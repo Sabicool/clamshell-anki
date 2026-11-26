@@ -1,0 +1,38 @@
+[package]
+name = "clamshell-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+description = "Anki's backend for Clamshell, the 3DS app: one C entry point taking a method name and JSON"
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ammonia = "4"
+anki = { path = "../../rslib", default-features = false, features = ["incremental-sync"] }
+anki-3ds-sqlite-vfs = { path = "../sqlite-vfs" }
+anki-3ds-sync-transport = { path = "../sync-transport" }
+anki_proto = { path = "../../rslib/proto" }
+data-encoding = "2.9.0"
+futures = { version = "0.3", default-features = false, features = ["executor"] }
+serde_json = "1"
+# getrandom and other POSIX functions Rust's std needs on Horizon
+shim-3ds = { git = "https://github.com/rust3ds/shim-3ds.git" }
+# the thread functions Rust's std::thread uses on the 3DS
+pthread-3ds = { git = "https://github.com/rust3ds/pthread-3ds.git" }
+
+[build-dependencies]
+cc = "1.2"
+
+[patch.crates-io]
+coarsetime = { path = "../../out/3ds/patched-deps/coarsetime" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
