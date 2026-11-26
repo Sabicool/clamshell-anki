@@ -252,6 +252,11 @@ fn open(session: &mut Session) -> Result<()> {
         let _ = c.close(None);
     }
     let path = session.path.clone();
+    // Only Clamshell uses these files, so a lock left by an unclean exit (the
+    // battery dying, say) is stale: remove it, or the collection won't open.
+    for suffix in [".lock", "-wal.lock", "-journal.lock"] {
+        let _ = std::fs::remove_dir(format!("{path}{suffix}"));
+    }
     anki_3ds_sync_transport::storage::recover(Path::new(&path)).map_err(err)?;
     let col = CollectionBuilder::new(&path)
         .set_tr(I18n::template_only())

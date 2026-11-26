@@ -28,6 +28,18 @@ static Result last_result;
 static int failed(Result r) { last_result = r; return R_FAILED(r); }
 
 static int missing(Result r) { return R_SUMMARY(r) == RS_NOTFOUND; }
+
+// Clamshell: on real hardware an SD operation failed where the emulator
+// succeeds. Record what failed, with Horizon's result code, so it can be
+// diagnosed; and retry, in case the card was briefly busy.
+static void log_failure(const char *op, const char *path, sqlite3_int64 off, int n, Result r, int attempt) {
+    FILE *f = fopen("sdmc:/3ds/clamshell/vfs-errors.txt", "a");
+    if (!f) return;
+    fprintf(f, "%s %s off=%lld n=%d result=0x%08lx attempt=%d\n", op, path, (long long)off, n, (unsigned long)r,
+            attempt);
+    fclose(f);
+}
+#define RETRIES 3
 static FS_Path fs_path(const char *s) { return fsMakePath(PATH_ASCII, s + 5); }
 static int valid(const char *s) {
     if (!s) return 0;
@@ -57,27 +69,61 @@ static int close_file(sqlite3_file *p) {
     p->pMethods = NULL; return rc;
 }
 static int read_file(sqlite3_file *p, void *buffer, int n, sqlite3_int64 off) {
+    SdFile *f = (SdFile *)p;
     u32 count = 0;
-    if (off < 0 || failed(FSFILE_Read(((SdFile *)p)->handle, &count, off, buffer, n))) return SQLITE_IOERR_READ;
+    if (off < 0) return SQLITE_IOERR_READ;
+    Result r = 0;
+    for (int attempt = 1; attempt <= RETRIES; attempt++) {
+        count = 0;
+        r = FSFILE_Read(f->handle, &count, off, buffer, n);
+        if (R_SUCCEEDED(r)) break;
+        log_failure("read", f->path, off, n, r, attempt);
+        // reading at or past the end is a short read to SQLite, not an error
+        u64 size = 0;
+        if (R_SUCCEEDED(FSFILE_GetSize(f->handle, &size)) && (u64)off >= size) {
+            memset(buffer, 0, n);
+            return SQLITE_IOERR_SHORT_READ;
+        }
+        svcSleepThread(5 * 1000000LL);
+    }
+    if (R_FAILED(r)) { last_result = r; return SQLITE_IOERR_READ; }
     if (count != (u32)n) { memset((char *)buffer + count, 0, n - count); return SQLITE_IOERR_SHORT_READ; }
     return SQLITE_OK;
 }
 static int write_file(sqlite3_file *p, const void *buffer, int n, sqlite3_int64 off) {
-    u32 count = 0;
-    if (off < 0 || failed(FSFILE_Write(((SdFile *)p)->handle, &count, off, buffer, n, 0)) || count != (u32)n) return SQLITE_IOERR_WRITE;
-    return SQLITE_OK;
+    SdFile *f = (SdFile *)p;
+    if (off < 0) return SQLITE_IOERR_WRITE;
+    for (int attempt = 1; attempt <= RETRIES; attempt++) {
+        u32 count = 0;
+        Result r = FSFILE_Write(f->handle, &count, off, buffer, n, 0);
+        if (R_SUCCEEDED(r) && count == (u32)n) return SQLITE_OK;
+        last_result = r;
+        log_failure("write", f->path, off, n, r, attempt);
+        svcSleepThread(5 * 1000000LL);
+    }
+    return SQLITE_IOERR_WRITE;
 }
 static int truncate_file(sqlite3_file *p, sqlite3_int64 n) {
     return n < 0 || failed(FSFILE_SetSize(((SdFile *)p)->handle, n)) ? SQLITE_IOERR_TRUNCATE : SQLITE_OK;
 }
 static int sync_file(sqlite3_file *p, int flags) {
     (void)flags;
-    if (failed(FSFILE_Flush(((SdFile *)p)->handle))) return SQLITE_IOERR_FSYNC;
-    ++flush_count; return SQLITE_OK;
+    SdFile *f = (SdFile *)p;
+    for (int attempt = 1; attempt <= RETRIES; attempt++) {
+        Result r = FSFILE_Flush(f->handle);
+        if (R_SUCCEEDED(r)) { ++flush_count; return SQLITE_OK; }
+        last_result = r;
+        log_failure("flush", f->path, 0, 0, r, attempt);
+        svcSleepThread(5 * 1000000LL);
+    }
+    return SQLITE_IOERR_FSYNC;
 }
 static int size_file(sqlite3_file *p, sqlite3_int64 *n) {
     u64 size;
-    if (failed(FSFILE_GetSize(((SdFile *)p)->handle, &size))) return SQLITE_IOERR_FSTAT;
+    if (failed(FSFILE_GetSize(((SdFile *)p)->handle, &size))) {
+        log_failure("size", ((SdFile *)p)->path, 0, 0, last_result, 1);
+        return SQLITE_IOERR_FSTAT;
+    }
     *n = (sqlite3_int64)size; return SQLITE_OK;
 }
 static int lock_file(sqlite3_file *p, int level) {
