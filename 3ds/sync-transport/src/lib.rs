@@ -84,6 +84,7 @@ struct RequestOptions {
     cancelled: extern "C" fn(*mut std::ffi::c_void) -> i32,
     progress: extern "C" fn(*mut std::ffi::c_void, u64, u64) -> i32,
     context: *mut std::ffi::c_void,
+    plain_http: i32,
 }
 
 struct TransferContext<'a> {
@@ -223,7 +224,9 @@ impl NativeSyncClient {
             >,
         >,
     ) -> Result<HttpResponse, SyncTransportError> {
-        if self.endpoint.scheme() != "https"
+        // Clamshell: http:// is allowed for a self-hosted server on the local network
+        let plain_http = self.endpoint.scheme() == "http";
+        if !(plain_http || self.endpoint.scheme() == "https")
             || !self.endpoint.username().is_empty()
             || self.endpoint.password().is_some()
         {
@@ -255,7 +258,7 @@ impl NativeSyncClient {
             progress,
         };
         let options = RequestOptions {
-            port: self.endpoint.port_or_known_default().unwrap_or(443) as u32,
+            port: self.endpoint.port_or_known_default().unwrap_or(if plain_http { 80 } else { 443 }) as u32,
             ca_file: ca.as_ptr(),
             upload_file: upload.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
             download_file: download.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
@@ -263,6 +266,7 @@ impl NativeSyncClient {
             cancelled: check_cancel,
             progress: update_progress,
             context: &mut context as *mut TransferContext as *mut _,
+            plain_http: plain_http as i32,
         };
         let mut raw_resp = RawHttpResponse {
             http_status: 0,
@@ -841,3 +845,4 @@ fn copy_with_cancel(
         total += count as u64;
     }
 }
+

@@ -10,6 +10,7 @@
 #include <strings.h>
 #include <stdlib.h>
 #include "dns.h"
+#include <arpa/inet.h>
 
 #define CA_FILE "sdmc:/3ds/anki-3ds/cacert.pem"
 #define MAX_RESPONSE_BYTES (8u * 1024u * 1024u)
@@ -119,7 +120,15 @@ int anki_3ds_https_post(
     allow_override = true;
 #endif
     uint64_t started = osGetTime();
-    int dns_rc = probe_dns_with_context(host, ip, dns_error, dns_cancel, (void *)options, allow_override);
+    int dns_rc;
+    struct in_addr literal;
+    if (inet_aton(host, &literal)) {
+        // an IP address, e.g. a sync server on the home network: nothing to look up
+        snprintf(ip, sizeof(ip), "%s", host);
+        dns_rc = 0;
+    } else {
+        dns_rc = probe_dns_with_context(host, ip, dns_error, dns_cancel, (void *)options, allow_override);
+    }
     out_resp->dns_ms = osGetTime() - started;
     if (dns_rc != 0) {
         out_resp->total_ms = out_resp->dns_ms;
@@ -134,7 +143,7 @@ int anki_3ds_https_post(
     }
     
     char url[512];
-    snprintf(url, sizeof(url), "https://%s:%u%s", host, options->port, path);
+    snprintf(url, sizeof(url), "%s://%s:%u%s", options->plain_http ? "http" : "https", host, options->port, path);
     
     char mapping[256];
     snprintf(mapping, sizeof(mapping), "%s:%u:%s", host, options->port, ip);
@@ -180,8 +189,8 @@ int anki_3ds_https_post(
     curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(easy, CURLOPT_HEADERDATA, out_resp);
     curl_easy_setopt(easy, CURLOPT_RESOLVE, resolve);
-    curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "https");
-    curl_easy_setopt(easy, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, options->plain_http ? "http" : "https");
+    curl_easy_setopt(easy, CURLOPT_REDIR_PROTOCOLS_STR, options->plain_http ? "http" : "https");
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(easy, CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);

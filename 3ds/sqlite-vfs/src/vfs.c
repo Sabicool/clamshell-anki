@@ -12,7 +12,8 @@
 #include <malloc.h>
 
 #define PATH_LIMIT 512
-#define PREFIX "sdmc:/3ds/anki-3ds/"
+// Clamshell: any app folder under sdmc:/3ds/ (Clamshell uses sdmc:/3ds/clamshell/)
+#define PREFIX "sdmc:/3ds/"
 typedef struct {
     sqlite3_file base;
     Handle handle;

@@ -47,6 +47,8 @@ typedef struct {
     int (*cancelled)(void *);
     int (*progress)(void *, uint64_t, uint64_t);
     void *context;
+    // Clamshell: plain HTTP for a self-hosted server on the local network
+    int plain_http;
 } Anki3dsRequestOptions;
 
 int anki_3ds_https_post(

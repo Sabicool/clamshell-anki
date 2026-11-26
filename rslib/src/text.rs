@@ -270,14 +270,14 @@ pub(crate) fn truncate_to_char_boundary(s: &mut String, mut max: usize) {
 }
 
 #[derive(Debug)]
-pub(crate) struct MediaRef<'a> {
+pub struct MediaRef<'a> {
     pub full_ref: &'a str,
     pub fname: &'a str,
     /// audio files may have things like &amp; that need decoding
     pub fname_decoded: Cow<'a, str>,
 }
 
-pub(crate) fn extract_media_refs(text: &str) -> Vec<MediaRef<'_>> {
+pub fn extract_media_refs(text: &str) -> Vec<MediaRef<'_>> {
     let mut out = vec![];
 
     for caps in HTML_MEDIA_TAGS.captures_iter(text) {
