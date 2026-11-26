@@ -257,6 +257,9 @@ fn open(session: &mut Session) -> Result<()> {
         .set_tr(I18n::template_only())
         .build()
         .map_err(err)?;
+    // Anki asks SQLite for a 40 MB page cache, sized for desktops; the 3DS has
+    // far less memory to spare, so use 8 MB like Clamshell's own build.
+    col.storage.db.execute_batch("pragma cache_size = -8000").map_err(err)?;
     session.col = Some(col);
     Ok(())
 }
