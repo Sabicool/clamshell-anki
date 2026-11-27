@@ -29,6 +29,21 @@ static int failed(Result r) { last_result = r; return R_FAILED(r); }
 
 static int missing(Result r) { return R_SUMMARY(r) == RS_NOTFOUND; }
 
+// Clamshell: how many SD operations of each kind, and how long they took,
+// since the last clamshell_vfs_stats call: 0 reads, 1 writes, 2 flushes, 3 other.
+static u64 io_count[4], io_ticks[4];
+#define IO_BEGIN u64 io_t0_ = svcGetSystemTick()
+#define IO_END(kind) (io_count[kind]++, io_ticks[kind] += svcGetSystemTick() - io_t0_)
+static Result counted(Result r, u64 t0) { io_count[3]++; io_ticks[3] += svcGetSystemTick() - t0; return r; }
+#define OTHER(call) counted((call), svcGetSystemTick())
+void clamshell_vfs_stats(u64 out[8]) {
+    for (int k = 0; k < 4; k++) {
+        out[2 * k] = io_count[k];
+        out[2 * k + 1] = io_ticks[k] / (SYSCLOCK_ARM11 / 1000);
+        io_count[k] = io_ticks[k] = 0;
+    }
+}
+
 // Clamshell: on real hardware an SD operation failed where the emulator
 // succeeds. Record what failed, with Horizon's result code, so it can be
 // diagnosed; and retry, in case the card was briefly busy.
@@ -56,7 +71,7 @@ static int unlock(sqlite3_file *p, int level) {
     SdFile *f = (SdFile *)p;
     if (f->lock && level == SQLITE_LOCK_NONE) {
         char path[PATH_LIMIT]; lock_path(f, path);
-        if (failed(FSUSER_DeleteDirectory(archive, fs_path(path)))) return SQLITE_IOERR_UNLOCK;
+        if (failed(OTHER(FSUSER_DeleteDirectory(archive, fs_path(path))))) return SQLITE_IOERR_UNLOCK;
     }
     f->lock = level; return SQLITE_OK;
 }
@@ -75,7 +90,9 @@ static int read_file(sqlite3_file *p, void *buffer, int n, sqlite3_int64 off) {
     Result r = 0;
     for (int attempt = 1; attempt <= RETRIES; attempt++) {
         count = 0;
+        IO_BEGIN;
         r = FSFILE_Read(f->handle, &count, off, buffer, n);
+        IO_END(0);
         if (R_SUCCEEDED(r)) break;
         log_failure("read", f->path, off, n, r, attempt);
         // reading at or past the end is a short read to SQLite, not an error
@@ -95,7 +112,9 @@ static int write_file(sqlite3_file *p, const void *buffer, int n, sqlite3_int64 
     if (off < 0) return SQLITE_IOERR_WRITE;
     for (int attempt = 1; attempt <= RETRIES; attempt++) {
         u32 count = 0;
+        IO_BEGIN;
         Result r = FSFILE_Write(f->handle, &count, off, buffer, n, 0);
+        IO_END(1);
         if (R_SUCCEEDED(r) && count == (u32)n) return SQLITE_OK;
         last_result = r;
         log_failure("write", f->path, off, n, r, attempt);
@@ -104,13 +123,15 @@ static int write_file(sqlite3_file *p, const void *buffer, int n, sqlite3_int64 
     return SQLITE_IOERR_WRITE;
 }
 static int truncate_file(sqlite3_file *p, sqlite3_int64 n) {
-    return n < 0 || failed(FSFILE_SetSize(((SdFile *)p)->handle, n)) ? SQLITE_IOERR_TRUNCATE : SQLITE_OK;
+    return n < 0 || failed(OTHER(FSFILE_SetSize(((SdFile *)p)->handle, n))) ? SQLITE_IOERR_TRUNCATE : SQLITE_OK;
 }
 static int sync_file(sqlite3_file *p, int flags) {
     (void)flags;
     SdFile *f = (SdFile *)p;
     for (int attempt = 1; attempt <= RETRIES; attempt++) {
+        IO_BEGIN;
         Result r = FSFILE_Flush(f->handle);
+        IO_END(2);
         if (R_SUCCEEDED(r)) { ++flush_count; return SQLITE_OK; }
         last_result = r;
         log_failure("flush", f->path, 0, 0, r, attempt);
@@ -120,7 +141,7 @@ static int sync_file(sqlite3_file *p, int flags) {
 }
 static int size_file(sqlite3_file *p, sqlite3_int64 *n) {
     u64 size;
-    if (failed(FSFILE_GetSize(((SdFile *)p)->handle, &size))) {
+    if (failed(OTHER(FSFILE_GetSize(((SdFile *)p)->handle, &size)))) {
         log_failure("size", ((SdFile *)p)->path, 0, 0, last_result, 1);
         return SQLITE_IOERR_FSTAT;
     }
@@ -133,10 +154,10 @@ static int lock_file(sqlite3_file *p, int level) {
     if (level <= f->lock) return SQLITE_OK;
     if (level > SQLITE_LOCK_NONE) {
         char path[PATH_LIMIT]; lock_path(f, path);
-        Result created = FSUSER_CreateDirectory(archive, fs_path(path), 0);
+        Result created = OTHER(FSUSER_CreateDirectory(archive, fs_path(path), 0));
         if (R_FAILED(created)) {
             Handle dir;
-            Result probed = FSUSER_OpenDirectory(&dir, archive, fs_path(path));
+            Result probed = OTHER(FSUSER_OpenDirectory(&dir, archive, fs_path(path)));
             int owned_by_this_file = R_SUCCEEDED(probed) && f->lock;
             if (R_SUCCEEDED(probed)) FSDIR_Close(dir);
             if (!owned_by_this_file) {
@@ -151,7 +172,7 @@ static int reserved(sqlite3_file *p, int *out) {
     SdFile *f = (SdFile *)p;
     if (f->lock) { *out = f->lock >= SQLITE_LOCK_RESERVED; return SQLITE_OK; }
     char path[PATH_LIMIT]; lock_path(f, path);
-    Handle dir; Result r = FSUSER_OpenDirectory(&dir, archive, fs_path(path));
+    Handle dir; Result r = OTHER(FSUSER_OpenDirectory(&dir, archive, fs_path(path)));
     if (R_SUCCEEDED(r)) { FSDIR_Close(dir); *out = 1; return SQLITE_OK; }
     if (missing(r)) { *out = 0; return SQLITE_OK; }
     last_result = r; return SQLITE_IOERR_CHECKRESERVEDLOCK;
@@ -177,9 +198,9 @@ static int open_file(sqlite3_vfs *v, const char *path, sqlite3_file *p, int flag
     if (flags & SQLITE_OPEN_READWRITE) mode |= FS_OPEN_WRITE;
     if (flags & SQLITE_OPEN_CREATE) mode |= FS_OPEN_CREATE;
     if (flags & SQLITE_OPEN_EXCLUSIVE) {
-        if (failed(FSUSER_CreateFile(archive, fs_path(path), 0, 0))) return SQLITE_CANTOPEN;
+        if (failed(OTHER(FSUSER_CreateFile(archive, fs_path(path), 0, 0)))) return SQLITE_CANTOPEN;
     }
-    if (failed(FSUSER_OpenFile(&f->handle, archive, fs_path(path), mode, 0))) return SQLITE_CANTOPEN;
+    if (failed(OTHER(FSUSER_OpenFile(&f->handle, archive, fs_path(path), mode, 0)))) return SQLITE_CANTOPEN;
     strcpy(f->path, path);
     f->delete_on_close = flags & SQLITE_OPEN_DELETEONCLOSE;
     p->pMethods = &methods;
@@ -189,7 +210,7 @@ static int open_file(sqlite3_vfs *v, const char *path, sqlite3_file *p, int flag
 static int delete_file(sqlite3_vfs *v, const char *path, int sync_dir) {
     (void)v; (void)sync_dir;
     if (!valid(path)) return SQLITE_IOERR_DELETE;
-    Result r = FSUSER_DeleteFile(archive, fs_path(path));
+    Result r = OTHER(FSUSER_DeleteFile(archive, fs_path(path)));
     if (R_SUCCEEDED(r) || missing(r)) return SQLITE_OK;
     last_result = r; return SQLITE_IOERR_DELETE;
 }
@@ -197,7 +218,7 @@ static int access_file(sqlite3_vfs *v, const char *path, int flags, int *out) {
     (void)v;
     if (!valid(path)) return SQLITE_IOERR_ACCESS;
     Handle h;
-    Result r = FSUSER_OpenFile(&h, archive, fs_path(path), FS_OPEN_READ | (flags == SQLITE_ACCESS_READWRITE ? FS_OPEN_WRITE : 0), 0);
+    Result r = OTHER(FSUSER_OpenFile(&h, archive, fs_path(path), FS_OPEN_READ | (flags == SQLITE_ACCESS_READWRITE ? FS_OPEN_WRITE : 0), 0));
     if (R_SUCCEEDED(r)) { FSFILE_Close(h); *out = 1; return SQLITE_OK; }
     if (missing(r)) { *out = 0; return SQLITE_OK; }
     last_result = r; return SQLITE_IOERR_ACCESS;

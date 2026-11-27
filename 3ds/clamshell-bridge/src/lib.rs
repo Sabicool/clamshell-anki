@@ -8,6 +8,8 @@
 //! card rendering and sync are upstream Anki code; this file only adapts
 //! them to the calls the 3DS interface makes.
 
+#![feature(alloc_error_hook)]
+
 // links getrandom() etc., which Rust's std needs on the 3DS
 extern crate shim_3ds;
 // and the pthreads Rust's std expects on Horizon
@@ -110,7 +112,44 @@ fn worker() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
     })
 }
 
+/// The call in progress, for crash.txt.
+static CURRENT_CALL: Mutex<String> = Mutex::new(String::new());
+
+const CRASH_FILE: &str = "sdmc:/3ds/clamshell/crash.txt";
+
+fn write_crash(what: &str) {
+    use std::io::Write;
+    let call = CURRENT_CALL.try_lock().map(|c| c.clone()).unwrap_or_else(|_| "?".into());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(CRASH_FILE) {
+        let _ = writeln!(f, "{} backend {what} (during {call})", TimestampSecs::now().0);
+    }
+}
+
+/// Panics and failed allocations abort the app; note why first.
+fn install_crash_hooks() {
+    std::panic::set_hook(Box::new(|info| write_crash(&format!("panic: {info}"))));
+    std::alloc::set_alloc_error_hook(|layout| {
+        let heap = unsafe { anki_3ds_transport_heap_used() };
+        // no allocating here: format into a fixed buffer
+        let mut buf = [0u8; 96];
+        let mut w = &mut buf[..];
+        use std::io::Write;
+        let _ = write!(w, "out of memory: {} bytes wanted, {} in use", layout.size(), heap);
+        let used = 96 - w.len();
+        write_crash(std::str::from_utf8(&buf[..used]).unwrap_or("out of memory"));
+    });
+}
+
+extern "C" {
+    fn anki_3ds_transport_heap_used() -> u32;
+    fn clamshell_vfs_stats(out: *mut u64);
+}
+
 fn run_call(method: &str, args: &str) -> String {
+    if let Ok(mut c) = CURRENT_CALL.try_lock() {
+        c.clear();
+        c.push_str(method);
+    }
     let method = method.to_string();
     let args = args.to_string();
     let started = std::time::Instant::now();
@@ -165,6 +204,7 @@ fn col(session: &mut Session) -> Result<&mut Collection> {
 fn dispatch(session: &mut Session, method: &str, args: &Value) -> Result<Value> {
     match method {
         "init" => {
+            install_crash_hooks();
             session.ca_file = s(args, "ca_file");
             let t = s(args, "trace_file");
             *TRACE.lock().unwrap_or_else(|p| p.into_inner()) = (!t.is_empty()).then_some(t);
@@ -172,6 +212,25 @@ fn dispatch(session: &mut Session, method: &str, args: &Value) -> Result<Value> 
             Ok(json!({}))
         }
         "set_clock" => set_clock(i(args, "minutes_west") as i32),
+        // SD card operations since the last call: counts and milliseconds
+        "io_stats" => {
+            let mut v = [0u64; 8];
+            unsafe { clamshell_vfs_stats(v.as_mut_ptr()) };
+            Ok(json!({
+                "reads": v[0], "read_ms": v[1], "writes": v[2], "write_ms": v[3],
+                "syncs": v[4], "sync_ms": v[5], "other": v[6], "other_ms": v[7],
+            }))
+        }
+        // copy the write-ahead log into the collection file (at safe moments:
+        // leaving a deck, closing the lid), so it never grows long
+        "checkpoint" => {
+            col(session)?
+                .storage
+                .db
+                .execute_batch("pragma wal_checkpoint(passive)")
+                .map_err(err)?;
+            Ok(json!({}))
+        }
         "open" => {
             session.path = s(args, "path");
             open(session)?;
@@ -262,9 +321,17 @@ fn open(session: &mut Session) -> Result<()> {
         .set_tr(I18n::template_only())
         .build()
         .map_err(err)?;
-    // Anki asks SQLite for a 40 MB page cache, sized for desktops; the 3DS has
-    // far less memory to spare, so use 8 MB like Clamshell's own build.
-    col.storage.db.execute_batch("pragma cache_size = -8000").map_err(err)?;
+    // Anki asks SQLite for a 40 MB page cache, sized for desktops; 16 MB
+    // keeps the parts of the collection studying uses in memory on the 3DS
+    // while leaving room for card rendering.
+    // synchronous = normal: with a write-ahead log, a commit no longer waits
+    // for the SD card to flush (the slowest thing a 3DS does); the log is
+    // still flushed at each checkpoint, and SQLite stays consistent either way.
+    // At worst a dead battery loses the last few answers, not the collection.
+    col.storage
+        .db
+        .execute_batch("pragma cache_size = -16000; pragma synchronous = normal")
+        .map_err(err)?;
     session.col = Some(col);
     Ok(())
 }
