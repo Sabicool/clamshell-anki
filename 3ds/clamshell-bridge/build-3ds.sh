@@ -3,6 +3,12 @@
 # Alex Molina's Anki 3DS app (3ds/app/build.sh). Output: out/3ds/clamshell-bridge/
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# curl's configure step fails in a path with spaces: build through a link
+if [[ "$PWD" == *" "* ]]; then
+    link="${TMPDIR:-/tmp}/clamshell-anki-$(id -u)"
+    ln -sfn "$PWD" "$link"
+    cd "$link"
+fi
 source 3ds/toolchain.sh
 python3 3ds/prepare-coarsetime.py
 export CARGO_TARGET_DIR="$PWD/out/3ds/collection-target"
