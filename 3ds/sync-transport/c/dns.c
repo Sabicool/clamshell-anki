@@ -237,7 +237,7 @@ retry:
         }
         close(fd);
     }
-    if (!configured && !fallback) {
+    if (!fallback) {
         /* On real hardware the table can list two IPv4 entries that are both
            0.0.0.0 (Wi-Fi still connecting, or no DNS handed out). Ask the
            system resolver, then fall back to public resolvers. */
@@ -248,6 +248,7 @@ retry:
             return 0;
         }
         fallback = true;
+        if (configured) goto failed;  /* the listed servers answered badly or not at all */
         memset(servers, 0, sizeof(servers));
         servers[0].family = servers[1].family = AF_INET;
         inet_pton(AF_INET, "1.1.1.1", &servers[0].ip);
@@ -255,6 +256,7 @@ retry:
         count = 2;
         goto retry;
     }
+failed:
     if (!configured) snprintf(error, 160, "No configured IPv4 DNS server: entries=%u families=%lu,%lu",
                               listed, (unsigned long)listed_family[0], (unsigned long)listed_family[1]);
     return -1;

@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include "dns.h"
 #include <arpa/inet.h>
+#include <time.h>
 
 #define CA_FILE "sdmc:/3ds/anki-3ds/cacert.pem"
 #define MAX_RESPONSE_BYTES (8u * 1024u * 1024u)
@@ -74,6 +75,63 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     return bytes;
 }
 
+
+/* One curl handle kept between requests, so a sync's requests share one
+   TCP+TLS connection instead of a fresh handshake each (seconds on a 3DS). */
+static CURL *g_easy = NULL;
+static bool g_easy_busy = false;
+static LightLock g_easy_lock;
+static bool g_easy_lock_ready = false;
+
+static CURL *acquire_easy(void) {
+    if (!g_easy_lock_ready) { LightLock_Init(&g_easy_lock); g_easy_lock_ready = true; }
+    LightLock_Lock(&g_easy_lock);
+    CURL *easy = NULL;
+    if (!g_easy_busy) {
+        if (!g_easy) g_easy = curl_easy_init();
+        else curl_easy_reset(g_easy);
+        if (g_easy) { g_easy_busy = true; easy = g_easy; }
+    }
+    LightLock_Unlock(&g_easy_lock);
+    return easy ? easy : curl_easy_init();
+}
+
+static void release_easy(CURL *easy, bool keep) {
+    LightLock_Lock(&g_easy_lock);
+    if (easy == g_easy) {
+        g_easy_busy = false;
+        if (!keep) { curl_easy_cleanup(g_easy); g_easy = NULL; }
+    } else {
+        curl_easy_cleanup(easy);
+    }
+    LightLock_Unlock(&g_easy_lock);
+}
+
+/* The last address a host resolved to: reused for half an hour, and as a
+   fallback whenever a lookup fails. */
+static char g_dns_host[256];
+static char g_dns_ip[16];
+static uint64_t g_dns_at;
+
+/* One line per request in sdmc:/3ds/clamshell/net-log.txt, for diagnosing
+   slow or failed syncs on hardware. */
+static void net_log(const char *host, const char *path, int rc, const Anki3dsHttpResponse *r,
+                    size_t sent, long connects, bool cached_dns) {
+    const char *file = "sdmc:/3ds/clamshell/net-log.txt";
+    FILE *f = fopen(file, "ab");
+    if (!f) return;
+    if (ftell(f) > 128 * 1024) { fclose(f); f = fopen(file, "wb"); if (!f) return; }
+    time_t now = time(NULL);
+    struct tm *t = localtime(&now);
+    fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d %s%s rc=%d http=%d dns=%llu%s tcp=%llu tls=%llu first=%llu total=%llu sent=%u got=%u new_conn=%ld %s\n",
+            t ? t->tm_year + 1900 : 0, t ? t->tm_mon + 1 : 0, t ? t->tm_mday : 0, t ? t->tm_hour : 0,
+            t ? t->tm_min : 0, t ? t->tm_sec : 0, host, path, rc, r->http_status,
+            (unsigned long long)r->dns_ms, cached_dns ? "(cached)" : "", (unsigned long long)r->tcp_ms,
+            (unsigned long long)r->tls_ms, (unsigned long long)r->first_byte_ms, (unsigned long long)r->total_ms,
+            (unsigned)sent, (unsigned)r->response_body_len, connects, r->error_msg);
+    fclose(f);
+}
+
 static int xfer_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow) {
     (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
     struct ResponseBuffer *buf = (struct ResponseBuffer *)clientp;
@@ -121,22 +179,40 @@ int anki_3ds_https_post(
 #endif
     uint64_t started = osGetTime();
     int dns_rc;
+    bool cached_dns = false;
     struct in_addr literal;
     if (inet_aton(host, &literal)) {
         // an IP address, e.g. a sync server on the home network: nothing to look up
         snprintf(ip, sizeof(ip), "%s", host);
         dns_rc = 0;
     } else {
-        dns_rc = probe_dns_with_context(host, ip, dns_error, dns_cancel, (void *)options, allow_override);
+        bool same_host = g_dns_ip[0] && !strcmp(g_dns_host, host);
+        if (same_host && osGetTime() - g_dns_at < 30u * 60u * 1000u) {
+            snprintf(ip, sizeof(ip), "%s", g_dns_ip);
+            dns_rc = 0;
+            cached_dns = true;
+        } else {
+            dns_rc = probe_dns_with_context(host, ip, dns_error, dns_cancel, (void *)options, allow_override);
+            if (dns_rc == 0 && strlen(host) < sizeof(g_dns_host)) {
+                snprintf(g_dns_host, sizeof(g_dns_host), "%s", host);
+                snprintf(g_dns_ip, sizeof(g_dns_ip), "%s", ip);
+                g_dns_at = osGetTime();
+            } else if (dns_rc != 0 && same_host) {
+                snprintf(ip, sizeof(ip), "%s", g_dns_ip);  // the lookup failed: try the last known address
+                dns_rc = 0;
+                cached_dns = true;
+            }
+        }
     }
     out_resp->dns_ms = osGetTime() - started;
     if (dns_rc != 0) {
         out_resp->total_ms = out_resp->dns_ms;
         snprintf(out_resp->error_msg, sizeof(out_resp->error_msg), "DNS failed: %s", dns_error);
+        net_log(host, path, -2, out_resp, body_len, 0, false);
         return -2;
     }
     
-    CURL *easy = curl_easy_init();
+    CURL *easy = acquire_easy();
     if (!easy) {
         snprintf(out_resp->error_msg, sizeof(out_resp->error_msg), "curl_easy_init failed");
         return -3;
@@ -165,14 +241,14 @@ int anki_3ds_https_post(
     FILE *upload = NULL;
     if (options->upload_file) {
         upload = fopen(options->upload_file, "rb");
-        if (!upload) { curl_easy_cleanup(easy); curl_slist_free_all(headers); curl_slist_free_all(resolve); return -4; }
+        if (!upload) { release_easy(easy, false); curl_slist_free_all(headers); curl_slist_free_all(resolve); return -4; }
         if (fseek(upload, 0, SEEK_END) || ftell(upload) < 0) {
-            fclose(upload); curl_easy_cleanup(easy); curl_slist_free_all(headers); curl_slist_free_all(resolve);
+            fclose(upload); release_easy(easy, false); curl_slist_free_all(headers); curl_slist_free_all(resolve);
             snprintf(out_resp->error_msg, sizeof(out_resp->error_msg), "cannot determine upload size"); return -4;
         }
         body_len = (size_t)ftell(upload);
         if (body_len > options->max_file_bytes) {
-            fclose(upload); curl_easy_cleanup(easy); curl_slist_free_all(headers); curl_slist_free_all(resolve);
+            fclose(upload); release_easy(easy, false); curl_slist_free_all(headers); curl_slist_free_all(resolve);
             snprintf(out_resp->error_msg, sizeof(out_resp->error_msg), "compressed upload exceeds protocol limit"); return -4;
         }
         rewind(upload);
@@ -181,7 +257,7 @@ int anki_3ds_https_post(
         rx_buf.file = fopen(options->download_file, "wb");
         if (!rx_buf.file) {
             if (upload) fclose(upload);
-            curl_easy_cleanup(easy); curl_slist_free_all(headers); curl_slist_free_all(resolve); return -4;
+            release_easy(easy, false); curl_slist_free_all(headers); curl_slist_free_all(resolve); return -4;
         }
     }
 
@@ -269,9 +345,14 @@ int anki_3ds_https_post(
     }
     curl_slist_free_all(headers);
     curl_slist_free_all(resolve);
-    curl_easy_cleanup(easy);
-    
-    return (code == CURLE_OK) ? 0 : (int)code;
+    long connects = 0;
+    curl_easy_getinfo(easy, CURLINFO_NUM_CONNECTS, &connects);
+    // a failed transfer may leave the connection in a bad state: start afresh next time
+    release_easy(easy, code == CURLE_OK);
+    if (code != CURLE_OK && cached_dns) g_dns_at = 0;  // and look the host up again
+    int rc = (code == CURLE_OK) ? 0 : (int)code;
+    net_log(host, path, rc, out_resp, body_len, connects, cached_dns);
+    return rc;
 }
 
 void anki_3ds_http_response_free(Anki3dsHttpResponse *resp) {
