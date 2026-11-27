@@ -10,6 +10,7 @@
 #ifndef DNS_PARSER_TEST
 #include <3ds.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <fcntl.h>
@@ -183,9 +184,12 @@ int probe_dns_with_context(const char *host, char ip[16], char error[160],
         if (count > 16) count = 16;
         memcpy(servers, table.bytes, count * sizeof(servers[0]));
     }
-    bool configured = false;
+    bool configured = false, fallback = false;
     /* Horizon exposes two configured DNS servers. Ignore unused table entries. */
     if (count > 2) count = 2;
+    unsigned listed = count;
+    uint32_t listed_family[2] = {count > 0 ? servers[0].family : 0, count > 1 ? servers[1].family : 0};
+retry:
     for (unsigned i = 0; i < count; i++) {
         if (servers[i].family != AF_INET || !servers[i].ip.s_addr) continue;
         configured = true;
@@ -233,8 +237,26 @@ int probe_dns_with_context(const char *host, char ip[16], char error[160],
         }
         close(fd);
     }
+    if (!configured && !fallback) {
+        /* On real hardware the table can list two IPv4 entries that are both
+           0.0.0.0 (Wi-Fi still connecting, or no DNS handed out). Ask the
+           system resolver, then fall back to public resolvers. */
+        struct hostent *found = gethostbyname(normalized);
+        if (found && found->h_addrtype == AF_INET && found->h_length == 4 && found->h_addr_list[0]) {
+            inet_ntop(AF_INET, found->h_addr_list[0], ip, 16);
+            error[0] = 0;
+            return 0;
+        }
+        fallback = true;
+        memset(servers, 0, sizeof(servers));
+        servers[0].family = servers[1].family = AF_INET;
+        inet_pton(AF_INET, "1.1.1.1", &servers[0].ip);
+        inet_pton(AF_INET, "8.8.8.8", &servers[1].ip);
+        count = 2;
+        goto retry;
+    }
     if (!configured) snprintf(error, 160, "No configured IPv4 DNS server: entries=%u families=%lu,%lu",
-                              count, (unsigned long)servers[0].family, (unsigned long)servers[1].family);
+                              listed, (unsigned long)listed_family[0], (unsigned long)listed_family[1]);
     return -1;
 }
 #else
