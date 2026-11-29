@@ -321,16 +321,16 @@ fn open(session: &mut Session) -> Result<()> {
         .set_tr(I18n::template_only())
         .build()
         .map_err(err)?;
-    // Anki asks SQLite for a 40 MB page cache, sized for desktops; 16 MB
+    // Anki asks SQLite for a 40 MB page cache, sized for desktops; 10 MB
     // keeps the parts of the collection studying uses in memory on the 3DS
-    // while leaving room for card rendering.
+    // while leaving room for card rendering (16 MB ran the console out).
     // synchronous = normal: with a write-ahead log, a commit no longer waits
     // for the SD card to flush (the slowest thing a 3DS does); the log is
     // still flushed at each checkpoint, and SQLite stays consistent either way.
     // At worst a dead battery loses the last few answers, not the collection.
     col.storage
         .db
-        .execute_batch("pragma cache_size = -16000; pragma synchronous = normal")
+        .execute_batch("pragma cache_size = -10000; pragma synchronous = normal")
         .map_err(err)?;
     session.col = Some(col);
     Ok(())
