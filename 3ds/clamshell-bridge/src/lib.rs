@@ -659,9 +659,22 @@ fn login(session: &mut Session, args: &Value) -> Result<Value> {
 }
 
 fn sync(session: &mut Session, args: &Value) -> Result<Value> {
-    let c = client(session, args)?;
     session.current = None;
-    let out = block_on(col(session)?.normal_sync_with_client(c)).map_err(err)?;
+    // The 3DS's Wi-Fi drops packets, and a sync that times out part way is
+    // rolled back on both sides: try again, twice, before giving up.
+    let mut attempt = 0;
+    let out = loop {
+        attempt += 1;
+        let c = client(session, args)?;
+        match block_on(col(session)?.normal_sync_with_client(c)) {
+            Ok(out) => break out,
+            Err(e) if attempt < 3 && matches!(e, anki::error::AnkiError::NetworkError { .. }) => {
+                trace(&format!("sync attempt {attempt} failed, trying again: {e}"));
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Err(e) => return Err(err(e)),
+        }
+    };
     let (status, upload_ok, download_ok) = match out.required {
         SyncActionRequired::NoChanges => ("no_changes", false, false),
         SyncActionRequired::NormalSyncRequired => ("synced", false, false),

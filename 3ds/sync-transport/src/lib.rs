@@ -161,8 +161,10 @@ impl Default for NativeSyncClient {
             endpoint: Url::try_from("https://sync.ankiweb.net/").expect("valid default URL"),
             sync_key: String::new(),
             session_key: simple_session_id(),
-            timeout: Duration::from_secs(30),
-            connect_timeout: Duration::from_secs(15),
+            // the 3DS's Wi-Fi loses packets: TCP's retries back off for many
+            // seconds, so allow that before giving up
+            timeout: Duration::from_secs(90),
+            connect_timeout: Duration::from_secs(30),
             cancel: Arc::new(AtomicBool::new(false)),
             ca_file: "sdmc:/3ds/anki-3ds/cacert.pem".into(),
         }
@@ -178,7 +180,7 @@ pub struct HttpResponse {
 
 impl NativeSyncClient {
     pub fn new(auth: SyncAuth) -> Self {
-        let timeout_secs = auth.io_timeout_secs.unwrap_or(30) as u64;
+        let timeout_secs = auth.io_timeout_secs.unwrap_or(90) as u64;
         Self {
             endpoint: auth
                 .endpoint
@@ -186,7 +188,7 @@ impl NativeSyncClient {
             sync_key: auth.hkey,
             session_key: simple_session_id(),
             timeout: Duration::from_secs(timeout_secs),
-            connect_timeout: Duration::from_secs(15),
+            connect_timeout: Duration::from_secs(30),
             cancel: Arc::new(AtomicBool::new(false)),
             ca_file: "sdmc:/3ds/anki-3ds/cacert.pem".into(),
         }

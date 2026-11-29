@@ -169,6 +169,7 @@ static void cache_update(const SdFile *f, const unsigned char *buf, int n, sqlit
 // so a saved answer is on the card as soon as SQLite says so.
 
 #define WBUF_CAP (256 * 1024)
+static char wal_to_blank[PATH_LIMIT];
 
 static int flush_writes(SdFile *f) {
     if (!f->wlen) return SQLITE_OK;
@@ -180,6 +181,11 @@ static int flush_writes(SdFile *f) {
 static int close_file(sqlite3_file *p) {
     SdFile *f = (SdFile *)p;
     int frc = flush_writes(f);
+    if (frc == SQLITE_OK && f->is_wal && wal_to_blank[0] && strcmp(f->path, wal_to_blank) == 0) {
+        static const unsigned char zeros[32];
+        frc = raw_write(f, zeros, sizeof zeros, 0);  // checkpointed: blank the header (see control)
+        wal_to_blank[0] = 0;
+    }
     cache_drop(f);
     free(f->wbuf);
     f->wbuf = NULL;
@@ -330,8 +336,24 @@ static int reserved(sqlite3_file *p, int *out) {
     if (missing(r)) { *out = 0; return SQLITE_OK; }
     last_result = r; return SQLITE_IOERR_CHECKRESERVEDLOCK;
 }
+// Clamshell: growing a file is very slow on the 3DS's FAT (each new cluster
+// costs a search of the table): a fresh write-ahead log made the first saves
+// of every session take 2.3 s each. So the log file is kept between sessions.
+// SQLite asks whether to keep it (SQLITE_FCNTL_PERSIST_WAL) only once a
+// closing checkpoint has succeeded; then the log's header is blanked as it
+// closes, so a later session - or a downloaded collection put in place of
+// this one - never replays it. After a crash the header is intact and SQLite
+// recovers from the log as usual.
 static int control(sqlite3_file *p, int op, void *arg) {
     if (op == SQLITE_FCNTL_LOCKSTATE) { *(int *)arg = ((SdFile *)p)->lock; return SQLITE_OK; }
+    if (op == SQLITE_FCNTL_PERSIST_WAL) {
+        int *v = arg;
+        if (*v < 0) {  // the question SQLite asks when closing, after a good checkpoint
+            *v = 1;
+            snprintf(wal_to_blank, sizeof wal_to_blank, "%s-wal", ((SdFile *)p)->path);
+        }
+        return SQLITE_OK;
+    }
     return SQLITE_NOTFOUND;
 }
 static int sector(sqlite3_file *p) { (void)p; return 4096; }
