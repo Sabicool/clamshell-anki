@@ -289,6 +289,22 @@ fn dispatch(session: &mut Session, method: &str, args: &Value) -> Result<Value> 
         }
         "card_op" => card_op(col(session)?, i(args, "card_id"), &s(args, "op"), i(args, "flag")),
         "media_refs" => media_refs(col(session)?, args),
+        // when this collection last synced (ms, 0 if never), whether it has
+        // changed since, and how many reviews haven't been sent
+        "sync_state" => {
+            let col = col(session)?;
+            let (ls, modified): (i64, i64) = col
+                .storage
+                .db
+                .query_row("select ls, mod from col", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(err)?;
+            let reviews: i64 = col
+                .storage
+                .db
+                .query_row("select count() from revlog where usn = -1", [], |r| r.get(0))
+                .map_err(err)?;
+            Ok(json!({ "last_sync": ls, "changed": modified > ls, "reviews": reviews }))
+        }
         "unsynced_reviews" => {
             let n: i64 = col(session)?
                 .storage
