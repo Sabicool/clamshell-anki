@@ -20,6 +20,11 @@ typedef struct {
     int lock;
     int delete_on_close;
     char path[PATH_LIMIT];
+    // Clamshell: writes waiting to go to the card as one (see write_file)
+    unsigned char *wbuf;
+    sqlite3_int64 woff;
+    int wlen;
+    int is_wal, commit_pending;
 } SdFile;
 static FS_Archive archive;
 static int archive_open;
@@ -75,41 +80,30 @@ static int unlock(sqlite3_file *p, int level) {
     }
     f->lock = level; return SQLITE_OK;
 }
-static int close_file(sqlite3_file *p) {
-    SdFile *f = (SdFile *)p;
-    int rc = failed(FSFILE_Close(f->handle)) ? SQLITE_IOERR_CLOSE : SQLITE_OK;
-    // A failed close keeps the lock in place; do not permit another writer.
-    if (rc == SQLITE_OK) rc = unlock(p, SQLITE_LOCK_NONE);
-    if (rc == SQLITE_OK && f->delete_on_close && failed(FSUSER_DeleteFile(archive, fs_path(f->path)))) rc = SQLITE_IOERR_DELETE;
-    p->pMethods = NULL; return rc;
-}
-static int read_file(sqlite3_file *p, void *buffer, int n, sqlite3_int64 off) {
-    SdFile *f = (SdFile *)p;
-    u32 count = 0;
-    if (off < 0) return SQLITE_IOERR_READ;
+// ---------------------------------------------------------------- raw I/O
+
+// One FSFILE_Read, retried; *count says how much arrived (short at the end).
+static int raw_read(SdFile *f, void *buffer, int n, sqlite3_int64 off, u32 *count) {
     Result r = 0;
     for (int attempt = 1; attempt <= RETRIES; attempt++) {
-        count = 0;
+        *count = 0;
         IO_BEGIN;
-        r = FSFILE_Read(f->handle, &count, off, buffer, n);
+        r = FSFILE_Read(f->handle, count, off, buffer, n);
         IO_END(0);
-        if (R_SUCCEEDED(r)) break;
+        if (R_SUCCEEDED(r)) return SQLITE_OK;
         log_failure("read", f->path, off, n, r, attempt);
         // reading at or past the end is a short read to SQLite, not an error
         u64 size = 0;
         if (R_SUCCEEDED(FSFILE_GetSize(f->handle, &size)) && (u64)off >= size) {
-            memset(buffer, 0, n);
-            return SQLITE_IOERR_SHORT_READ;
+            *count = 0;
+            return SQLITE_OK;
         }
         svcSleepThread(5 * 1000000LL);
     }
-    if (R_FAILED(r)) { last_result = r; return SQLITE_IOERR_READ; }
-    if (count != (u32)n) { memset((char *)buffer + count, 0, n - count); return SQLITE_IOERR_SHORT_READ; }
-    return SQLITE_OK;
+    last_result = r;
+    return SQLITE_IOERR_READ;
 }
-static int write_file(sqlite3_file *p, const void *buffer, int n, sqlite3_int64 off) {
-    SdFile *f = (SdFile *)p;
-    if (off < 0) return SQLITE_IOERR_WRITE;
+static int raw_write(SdFile *f, const void *buffer, int n, sqlite3_int64 off) {
     for (int attempt = 1; attempt <= RETRIES; attempt++) {
         u32 count = 0;
         IO_BEGIN;
@@ -122,12 +116,168 @@ static int write_file(sqlite3_file *p, const void *buffer, int n, sqlite3_int64 
     }
     return SQLITE_IOERR_WRITE;
 }
+
+// ---------------------------------------------------------------- read cache
+// Clamshell: every FSFILE_Read is a slow request to the system (about 4 ms on
+// a New 3DS for one 4 KB page), and SQLite reads a page at a time. Reading 32
+// KB blocks and keeping the last 64 of them (2 MB) needs far fewer requests,
+// above all when a deck is first opened. Writes update cached blocks, so they
+// always match the file.
+
+#define RBLOCK (32 * 1024)
+#define RBLOCKS 64
+typedef struct {
+    const SdFile *owner;
+    sqlite3_int64 start;
+    int valid;  // bytes read (less near the end of the file)
+    u32 used;   // for least-recently-used replacement
+    unsigned char *data;
+} RBlock;
+static RBlock rcache[RBLOCKS];
+static u32 rclock;
+
+static void cache_drop(const SdFile *f) {
+    for (int i = 0; i < RBLOCKS; i++)
+        if (rcache[i].owner == f) rcache[i].owner = NULL;
+}
+static RBlock *cache_find(const SdFile *f, sqlite3_int64 start) {
+    for (int i = 0; i < RBLOCKS; i++)
+        if (rcache[i].owner == f && rcache[i].start == start) return &rcache[i];
+    return NULL;
+}
+// copies a write into any cached block it touches
+static void cache_update(const SdFile *f, const unsigned char *buf, int n, sqlite3_int64 off) {
+    for (int i = 0; i < RBLOCKS; i++) {
+        RBlock *b = &rcache[i];
+        if (b->owner != f || off >= b->start + RBLOCK || off + n <= b->start) continue;
+        sqlite3_int64 lo = off > b->start ? off : b->start;
+        sqlite3_int64 hi = off + n < b->start + RBLOCK ? off + n : b->start + RBLOCK;
+        if (lo > b->start + b->valid) {  // past what was read: a gap we don't know
+            b->owner = NULL;
+            continue;
+        }
+        memcpy(b->data + (lo - b->start), buf + (lo - off), (size_t)(hi - lo));
+        if (hi - b->start > b->valid) b->valid = (int)(hi - b->start);
+    }
+}
+
+// ---------------------------------------------------------------- write buffer
+// Clamshell: SQLite writes each write-ahead log frame as a 24-byte header and
+// a 4 KB page, two requests of ~15 ms each on a 3DS: about 26 for one answer.
+// Consecutive writes are gathered and sent as one. In the log, the frame that
+// commits a transaction (its header gives the database size) is sent at once,
+// so a saved answer is on the card as soon as SQLite says so.
+
+#define WBUF_CAP (256 * 1024)
+
+static int flush_writes(SdFile *f) {
+    if (!f->wlen) return SQLITE_OK;
+    int rc = raw_write(f, f->wbuf, f->wlen, f->woff);
+    f->wlen = 0;
+    return rc;
+}
+
+static int close_file(sqlite3_file *p) {
+    SdFile *f = (SdFile *)p;
+    int frc = flush_writes(f);
+    cache_drop(f);
+    free(f->wbuf);
+    f->wbuf = NULL;
+    int rc = failed(FSFILE_Close(f->handle)) ? SQLITE_IOERR_CLOSE : SQLITE_OK;
+    if (rc == SQLITE_OK) rc = frc;
+    // A failed close keeps the lock in place; do not permit another writer.
+    if (rc == SQLITE_OK) rc = unlock(p, SQLITE_LOCK_NONE);
+    if (rc == SQLITE_OK && f->delete_on_close && failed(FSUSER_DeleteFile(archive, fs_path(f->path)))) rc = SQLITE_IOERR_DELETE;
+    p->pMethods = NULL; return rc;
+}
+static int read_file(sqlite3_file *p, void *buffer, int n, sqlite3_int64 off) {
+    SdFile *f = (SdFile *)p;
+    if (off < 0) return SQLITE_IOERR_READ;
+    unsigned char *out = buffer;
+    while (n > 0) {
+        sqlite3_int64 start = off - off % RBLOCK;
+        RBlock *b = cache_find(f, start);
+        if (!b) {
+            // pending writes go out first, so the block read matches the file
+            if (f->wlen && f->woff < start + RBLOCK && f->woff + f->wlen > start) {
+                int rc = flush_writes(f);
+                if (rc != SQLITE_OK) return rc;
+            }
+            int victim = 0;
+            for (int i = 1; i < RBLOCKS; i++)
+                if (!rcache[i].owner || (rcache[victim].owner && rcache[i].used < rcache[victim].used)) victim = i;
+            b = &rcache[victim];
+            if (!b->data) b->data = malloc(RBLOCK);
+            if (!b->data) {  // no memory for the cache: read directly
+                u32 count = 0;
+                int rc = raw_read(f, out, n, off, &count);
+                if (rc != SQLITE_OK) return rc;
+                if (count != (u32)n) { memset(out + count, 0, n - count); return SQLITE_IOERR_SHORT_READ; }
+                return SQLITE_OK;
+            }
+            u32 count = 0;
+            b->owner = NULL;
+            int rc = raw_read(f, b->data, RBLOCK, start, &count);
+            if (rc != SQLITE_OK) return rc;
+            b->owner = f;
+            b->start = start;
+            b->valid = (int)count;
+        }
+        b->used = ++rclock;
+        int in_block = (int)(off - start);
+        int take = RBLOCK - in_block < n ? RBLOCK - in_block : n;
+        if (in_block + take > b->valid) {  // the file ends here
+            int have = b->valid > in_block ? b->valid - in_block : 0;
+            if (have) memcpy(out, b->data + in_block, have);
+            memset(out + have, 0, n - have);
+            return SQLITE_IOERR_SHORT_READ;
+        }
+        memcpy(out, b->data + in_block, take);
+        out += take;
+        off += take;
+        n -= take;
+    }
+    return SQLITE_OK;
+}
+static int write_file(sqlite3_file *p, const void *buffer, int n, sqlite3_int64 off) {
+    SdFile *f = (SdFile *)p;
+    if (off < 0) return SQLITE_IOERR_WRITE;
+    const unsigned char *in = buffer;
+    cache_update(f, in, n, off);
+    if (!f->wbuf) f->wbuf = malloc(WBUF_CAP);
+    if (!f->wbuf || n > WBUF_CAP) {
+        int rc = flush_writes(f);
+        return rc != SQLITE_OK ? rc : raw_write(f, in, n, off);
+    }
+    if (f->wlen && (off != f->woff + f->wlen || f->wlen + n > WBUF_CAP)) {
+        int rc = flush_writes(f);
+        if (rc != SQLITE_OK) return rc;
+    }
+    if (!f->wlen) f->woff = off;
+    memcpy(f->wbuf + f->wlen, in, n);
+    f->wlen += n;
+    if (f->is_wal) {
+        if (f->commit_pending) {  // the committing frame's page: send the transaction now
+            f->commit_pending = 0;
+            return flush_writes(f);
+        }
+        // a frame header whose "database size after commit" field is set
+        if (n == 24 && (in[4] | in[5] | in[6] | in[7])) f->commit_pending = 1;
+    }
+    return SQLITE_OK;
+}
 static int truncate_file(sqlite3_file *p, sqlite3_int64 n) {
-    return n < 0 || failed(OTHER(FSFILE_SetSize(((SdFile *)p)->handle, n))) ? SQLITE_IOERR_TRUNCATE : SQLITE_OK;
+    SdFile *f = (SdFile *)p;
+    int rc = flush_writes(f);
+    if (rc != SQLITE_OK) return rc;
+    cache_drop(f);
+    return n < 0 || failed(OTHER(FSFILE_SetSize(f->handle, n))) ? SQLITE_IOERR_TRUNCATE : SQLITE_OK;
 }
 static int sync_file(sqlite3_file *p, int flags) {
     (void)flags;
     SdFile *f = (SdFile *)p;
+    int rc = flush_writes(f);
+    if (rc != SQLITE_OK) return rc;
     for (int attempt = 1; attempt <= RETRIES; attempt++) {
         IO_BEGIN;
         Result r = FSFILE_Flush(f->handle);
@@ -140,12 +290,15 @@ static int sync_file(sqlite3_file *p, int flags) {
     return SQLITE_IOERR_FSYNC;
 }
 static int size_file(sqlite3_file *p, sqlite3_int64 *n) {
+    SdFile *f = (SdFile *)p;
     u64 size;
-    if (failed(OTHER(FSFILE_GetSize(((SdFile *)p)->handle, &size)))) {
-        log_failure("size", ((SdFile *)p)->path, 0, 0, last_result, 1);
+    if (failed(OTHER(FSFILE_GetSize(f->handle, &size)))) {
+        log_failure("size", f->path, 0, 0, last_result, 1);
         return SQLITE_IOERR_FSTAT;
     }
-    *n = (sqlite3_int64)size; return SQLITE_OK;
+    *n = (sqlite3_int64)size;
+    if (f->wlen && f->woff + f->wlen > *n) *n = f->woff + f->wlen;  // writes not sent yet
+    return SQLITE_OK;
 }
 static int lock_file(sqlite3_file *p, int level) {
     SdFile *f = (SdFile *)p;
@@ -203,6 +356,8 @@ static int open_file(sqlite3_vfs *v, const char *path, sqlite3_file *p, int flag
     if (failed(OTHER(FSUSER_OpenFile(&f->handle, archive, fs_path(path), mode, 0)))) return SQLITE_CANTOPEN;
     strcpy(f->path, path);
     f->delete_on_close = flags & SQLITE_OPEN_DELETEONCLOSE;
+    size_t len = strlen(path);
+    f->is_wal = len > 4 && strcmp(path + len - 4, "-wal") == 0;
     p->pMethods = &methods;
     if (out) *out = flags;
     return SQLITE_OK;
