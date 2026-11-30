@@ -1,8 +1,13 @@
 # Clamshell's Anki backend
 
-This is the backend of [Clamshell](https://github.com/Sabicool/clamshell), an Anki-compatible flashcard app for the New Nintendo 3DS. It's Anki's own source ([ankitects/anki](https://github.com/ankitects/anki), currently 26.09.3), with [Alex Molina's Anki 3DS port](https://github.com/AlexMolina08/anki-3ds) on top (which first got Anki's Rust backend running on the console), plus what Clamshell adds. Clamshell's interface, card renderer and controls live in the Clamshell repository, which includes this one as its `anki` submodule.
+This is the backend of [Clamshell](https://github.com/Sabicool/clamshell), an Anki-compatible flashcard app for the New Nintendo 3DS. It's Anki's own source ([ankitects/anki](https://github.com/ankitects/anki), currently 26.09.4), with [Alex Molina's Anki 3DS port](https://github.com/AlexMolina08/anki-3ds) on top (which first got Anki's Rust backend running on the console), plus what Clamshell adds. Clamshell's interface, card renderer and controls live in the Clamshell repository, which includes this one as its `anki` submodule.
 
 It's unofficial and not made or endorsed by Ankitects or the Anki team.
+
+<p align="center"><img src="3ds/clamshell-bridge/docs/overview.png" alt="Clamshell on a New 3DS: the deck list with sync status, a card with a stacked fraction, a card with an image, and night mode" width="100%"></p>
+<p align="center"><img src="3ds/clamshell-bridge/docs/features.png" alt="Clamshell's ring of actions, the More menu, the stylus scratchpad and the magnifier" width="100%"></p>
+
+Clamshell 0.4.0 runs on this backend: it's used for daily reviews on a New 3DS with a 17,000-card collection, syncing with an Anki sync server. Installing Clamshell, its features and controls are described in [Clamshell's README](https://github.com/Sabicool/clamshell#readme).
 
 ## What's here
 
@@ -57,14 +62,6 @@ AGPL-3.0-or-later, like Anki. See [LICENSE](LICENSE).
 
 An unofficial Anki port for the original Nintendo 3DS. Collections, scheduling,
 FSRS and synchronization use Anki's Rust backend. 
-
-The console runs independently; 
-
-## Screenshots
-
-| Decks | Review |
-| --- | --- |
-| ![Deck list](3ds/docs/images/decks.png) | ![Answer and rating buttons](3ds/docs/images/review.png) |
 
 ## Status
 
