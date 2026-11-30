@@ -1,3 +1,58 @@
+# Clamshell's Anki backend
+
+This is the backend of [Clamshell](https://github.com/Sabicool/clamshell), an Anki-compatible flashcard app for the New Nintendo 3DS. It's Anki's own source ([ankitects/anki](https://github.com/ankitects/anki), currently 26.09.3), with [Alex Molina's Anki 3DS port](https://github.com/AlexMolina08/anki-3ds) on top (which first got Anki's Rust backend running on the console), plus what Clamshell adds. Clamshell's interface, card renderer and controls live in the Clamshell repository, which includes this one as its `anki` submodule.
+
+It's unofficial and not made or endorsed by Ankitects or the Anki team.
+
+## What's here
+
+All of Clamshell's work is on the `clamshell` branch (the default):
+
+- `3ds/clamshell-bridge/`: a Rust static library exposing Anki's backend to Clamshell's C++ app through one JSON call (`clamshell_call`): opening a collection, the deck list, studying (Anki's own queue and FSRS scheduling), card rendering, bury/suspend/flag/mark, undo, media references and sync. Network calls run on their own thread. A panic or failed allocation is noted in `sdmc:/3ds/clamshell/crash.txt`.
+- `3ds/sqlite-vfs/`: Alex's SD card storage for SQLite, changed for speed on the 3DS, where every SD request is slow: consecutive writes are sent as one (a saved answer is one write, sent at its commit), reads come in 32 KB blocks through a 2 MB cache, and the write-ahead log is kept between sessions (its header is blanked after a clean checkpoint, so it's never replayed) because growing a file on the 3DS's FAT is very slow. It counts and times its operations for Clamshell's timing log.
+- `3ds/sync-transport/`: Alex's HTTPS transport (curl and mbedTLS), changed to allow a self-hosted server over plain HTTP or an IP address, keep one connection for a whole sync, cache DNS with fallbacks, wait out a lossy Wi-Fi link (90 s without progress, 30 s to connect), and log each request's timings.
+- `3ds/clamshell-bridge/rename-pthread.sh`: renames the Rust side's `pthread_*` symbols after building, so C and C++ code linked beside it keeps libctru's pthread (the two use different mutex layouts).
+
+## Building
+
+With devkitPro's 3ds-dev, Python 3.11+, CMake, protoc and rustup:
+
+```bash
+bash 3ds/setup.sh
+```
+
+```bash
+bash 3ds/clamshell-bridge/build-3ds.sh
+```
+
+This produces `out/3ds/clamshell-bridge/libclamshell_bridge.a`, which Clamshell links (`make -C 3ds anki` in the Clamshell repository). The script works from a path with spaces by building through a link. Clamshell's CI builds this on every push.
+
+## Following Anki
+
+This repository's history is Anki's, so a new Anki release is merged like any other branch:
+
+```bash
+git remote add upstream https://github.com/ankitects/anki.git
+```
+
+```bash
+git fetch upstream --tags
+```
+
+```bash
+git merge 26.12
+```
+
+Conflicts, if any, are in the few places Alex's port and Clamshell change Anki itself (storage and sync); everything else is new files under `3ds/`.
+
+## Licence
+
+AGPL-3.0-or-later, like Anki. See [LICENSE](LICENSE).
+
+---
+
+*Alex Molina's original README for Anki 3DS follows. Its install instructions are for his app, not Clamshell.*
+
 # Anki 3DS
 
 An unofficial Anki port for the original Nintendo 3DS. Collections, scheduling,
