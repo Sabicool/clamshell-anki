@@ -51,7 +51,7 @@ AGPL-3.0-or-later, like Anki. See [LICENSE](LICENSE).
 
 ---
 
-*Alex Molina's original README for Anki 3DS follows. Its install instructions are for his app, not Clamshell.*
+*Alex Molina's original README for Anki 3DS follows (his install instructions and downloads are left out: this repository has no releases of its own; Clamshell is installed from [Clamshell's releases](https://github.com/Sabicool/clamshell/releases)).*
 
 # Anki 3DS
 
@@ -59,39 +59,6 @@ An unofficial Anki port for the original Nintendo 3DS. Collections, scheduling,
 FSRS and synchronization use Anki's Rust backend. 
 
 The console runs independently; 
-
-## Install
-
-Download a build from [Releases](https://github.com/AlexMolina08/anki-3ds/releases).
-
-| Format | Installation |
-| --- | --- |
-| `.3dsx` | Copy to `SD:/3ds/anki-3ds/anki-3ds.3dsx`, then open Homebrew Launcher. |
-| `.cia` | Copy to the SD card, select it in FBI and install. Open Anki 3DS from HOME Menu. |
-
-### Install directly with FBI
-
-In FBI, select **Remote Install → Scan QR Code**, then scan this code and
-confirm the installation. Wi-Fi is required. The code downloads the v0.3.2 CIA
-directly from this repository’s GitHub release.
-
-![Install Anki 3DS v0.3.2 with FBI](3ds/docs/images/install-qr.png)
-
-[Direct CIA download](https://github.com/AlexMolina08/anki-3ds/releases/download/v0.3.2/anki-3ds.cia)
-
-Both formats use `SD:/3ds/anki-3ds/` for the collection, saved login and settings.
-Back up this folder before testing or upgrading. Replace the executable or install
-an updated CIA without deleting the folder. The ZIP includes both formats,
-licenses and a build manifest; `SHA256SUMS` accompanies each release.
-
-Press SELECT for the menu. **Log in** checks AnkiWeb authentication and saves the
-session without transferring a collection. **Sync** reuses that login. Full sync
-asks for a direction and confirmation before replacing a collection. **Log out**
-removes the saved login from SD. Passwords are not saved; stored session tokens
-are plaintext credentials and should not be shared.
-
-English and Spanish follow the console language, with a menu override.
-[Controls and storage details](3ds/app/README.md).
 
 ## Screenshots
 
