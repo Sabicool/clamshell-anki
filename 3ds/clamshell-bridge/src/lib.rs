@@ -288,6 +288,22 @@ fn dispatch(session: &mut Session, method: &str, args: &Value) -> Result<Value> 
             Ok(json!({ "ids": ids }))
         }
         "card_op" => card_op(col(session)?, i(args, "card_id"), &s(args, "op"), i(args, "flag")),
+        "rebuild_filtered" => {
+            session.current = None;
+            let n = col(session)?
+                .rebuild_filtered_deck(anki::decks::DeckId(i(args, "id")))
+                .map_err(err)?
+                .output;
+            Ok(json!({ "cards": n }))
+        }
+        "empty_filtered" => {
+            session.current = None;
+            col(session)?
+                .empty_filtered_deck(anki::decks::DeckId(i(args, "id")))
+                .map_err(err)?;
+            Ok(json!({}))
+        }
+        "custom_study" => custom_study(session, args),
         "media_refs" => media_refs(col(session)?, args),
         // when this collection last synced (ms, 0 if never), whether it has
         // changed since, and how many reviews haven't been sent
@@ -425,6 +441,51 @@ fn deck_info(col: &mut Collection, id: i64) -> Result<Value> {
         None => String::new(),
     };
     Ok(json!({ "name": deck.human_name(), "preset": preset, "filtered": matches!(deck.kind, anki::decks::DeckKind::Filtered(_)) }))
+}
+
+/// Anki's Custom Study: more new cards or reviews today (the deck itself), or a
+/// "Custom Study Session" filtered deck (review ahead, forgotten, preview, cram).
+/// Returns the deck to study.
+fn custom_study(session: &mut Session, args: &Value) -> Result<Value> {
+    use anki_proto::scheduler::custom_study_request::cram::CramKind;
+    use anki_proto::scheduler::custom_study_request::Cram;
+    use anki_proto::scheduler::custom_study_request::Value as V;
+    session.current = None;
+    let deck_id = i(args, "deck_id");
+    let n = i(args, "value").max(1);
+    let kind = s(args, "kind");
+    let value = match kind.as_str() {
+        "new" => V::NewLimitDelta(n as i32),
+        "review" => V::ReviewLimitDelta(n as i32),
+        "forgot" => V::ForgotDays(n as u32),
+        "ahead" => V::ReviewAheadDays(n as u32),
+        "preview" => V::PreviewDays(n as u32),
+        "cram" => V::Cram(Cram {
+            kind: match s(args, "cram").as_str() {
+                "due" => CramKind::Due,
+                "new" => CramKind::New,
+                "review" => CramKind::Review,
+                _ => CramKind::All,
+            } as i32,
+            card_limit: n as u32,
+            tags_to_include: vec![],
+            tags_to_exclude: vec![],
+        }),
+        _ => return Err(format!("unknown custom study {kind}")),
+    };
+    let col = col(session)?;
+    col.custom_study(anki_proto::scheduler::CustomStudyRequest {
+        deck_id,
+        value: Some(value),
+    })
+    .map_err(err)?;
+    let study = if kind == "new" || kind == "review" {
+        deck_id
+    } else {
+        // the session deck, just built
+        col.get_deck_id("Custom Study Session").map_err(err)?.map(|d| d.0).unwrap_or(deck_id)
+    };
+    Ok(json!({ "deck_id": study }))
 }
 
 // ---------------------------------------------------------------- study

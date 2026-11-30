@@ -7,13 +7,13 @@ It's unofficial and not made or endorsed by Ankitects or the Anki team.
 <p align="center"><img src="3ds/clamshell-bridge/docs/overview.png" alt="Clamshell on a New 3DS: the deck list with sync status, a card with a stacked fraction, a card with an image, and night mode" width="100%"></p>
 <p align="center"><img src="3ds/clamshell-bridge/docs/features.png" alt="Clamshell's ring of actions, the More menu, the stylus scratchpad and the magnifier" width="100%"></p>
 
-Clamshell 0.4.0 runs on this backend: it's used for daily reviews on a New 3DS with a 17,000-card collection, syncing with an Anki sync server. Installing Clamshell, its features and controls are described in [Clamshell's README](https://github.com/Sabicool/clamshell#readme).
+Clamshell 0.5.0 runs on this backend: it's used for daily reviews on a New 3DS with a 17,000-card collection. It syncs with Anki's own sync code, which works with AnkiWeb as well as a self-hosted Anki sync server; published builds use a self-hosted server, because AnkiWeb's terms only allow Anki's own apps. Installing Clamshell, its features and controls are described in [Clamshell's README](https://github.com/Sabicool/clamshell#readme).
 
 ## What's here
 
 All of Clamshell's work is on the `clamshell` branch (the default):
 
-- `3ds/clamshell-bridge/`: a Rust static library exposing Anki's backend to Clamshell's C++ app through one JSON call (`clamshell_call`): opening a collection, the deck list, studying (Anki's own queue and FSRS scheduling), card rendering, bury/suspend/flag/mark, undo, media references and sync. Network calls run on their own thread. A panic or failed allocation is noted in `sdmc:/3ds/clamshell/crash.txt`.
+- `3ds/clamshell-bridge/`: a Rust static library exposing Anki's backend to Clamshell's C++ app through one JSON call (`clamshell_call`): opening a collection, the deck list, studying (Anki's own queue and FSRS scheduling), custom study, rebuilding and emptying filtered decks, card rendering, bury/suspend/flag/mark, undo, media references and sync. Network calls run on their own thread. A panic or failed allocation is noted in `sdmc:/3ds/clamshell/crash.txt`.
 - `3ds/sqlite-vfs/`: Alex's SD card storage for SQLite, changed for speed on the 3DS, where every SD request is slow: consecutive writes are sent as one (a saved answer is one write, sent at its commit), reads come in 32 KB blocks through a 2 MB cache, and the write-ahead log is kept between sessions (its header is blanked after a clean checkpoint, so it's never replayed) because growing a file on the 3DS's FAT is very slow. It counts and times its operations for Clamshell's timing log.
 - `3ds/sync-transport/`: Alex's HTTPS transport (curl and mbedTLS), changed to allow a self-hosted server over plain HTTP or an IP address, keep one connection for a whole sync, cache DNS with fallbacks, wait out a lossy Wi-Fi link (90 s without progress, 30 s to connect), and log each request's timings.
 - `3ds/clamshell-bridge/rename-pthread.sh`: renames the Rust side's `pthread_*` symbols after building, so C and C++ code linked beside it keeps libctru's pthread (the two use different mutex layouts).
