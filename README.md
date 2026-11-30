@@ -7,7 +7,7 @@ It's unofficial and not made or endorsed by Ankitects or the Anki team.
 <p align="center"><img src="3ds/clamshell-bridge/docs/overview.png" alt="Clamshell on a New 3DS: the deck list with sync status, a card with a stacked fraction, a card with an image, and night mode" width="100%"></p>
 <p align="center"><img src="3ds/clamshell-bridge/docs/features.png" alt="Clamshell's ring of actions, the More menu, the stylus scratchpad and the magnifier" width="100%"></p>
 
-Clamshell 0.5.0 runs on this backend: it's used for daily reviews on a New 3DS with a 17,000-card collection. It syncs with Anki's own sync code, which works with AnkiWeb as well as a self-hosted Anki sync server; published builds use a self-hosted server, because AnkiWeb's terms only allow Anki's own apps. Installing Clamshell, its features and controls are described in [Clamshell's README](https://github.com/Sabicool/clamshell#readme).
+Clamshell 0.5.0 runs on this backend: it's used for daily reviews on a New 3DS with a 17,000-card collection. It syncs with AnkiWeb, with the Anki team's permission, or a self-hosted Anki sync server, using Anki's own sync code. That permission comes with keeping reasonably up to date with Anki, so this backend follows Anki's releases. Installing Clamshell, its features and controls are described in [Clamshell's README](https://github.com/Sabicool/clamshell#readme).
 
 ## What's here
 
